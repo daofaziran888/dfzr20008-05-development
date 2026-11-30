@@ -6,29 +6,40 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 
 from app.business import (
+    accept_pickup_request,
     agency_referral_to_care_plan,
     assign_device_to_elder,
     assign_volunteer,
     check_care_level_escalation,
     community_manager_dashboard,
+    confirm_dispatch,
+    correct_health_restrictions,
+    deliver_meal,
     determine_care_level,
+    dispatch_receipt,
     emergency_rescue_with_notify,
     evaluate_rehab_progress,
+    handover_to_next_shift,
     health_manager_dashboard,
     link_health_file_to_elder,
     nurse_dashboard,
+    pickup_request_status,
     plan_meal_from_care,
     rate_clean_service,
     rate_meal_service,
     record_fund_with_eval,
     record_mental_care_with_health,
     return_device,
+    scan_pickup,
     schedule_cleaning_from_care,
     schedule_health_check_from_file,
     schedule_home_visit_from_care_plan,
     schedule_medicine_from_health,
     schedule_rehab_from_care,
+    swap_side_dishes,
+    sweep_expired_meals,
     update_health_from_check,
+    verify_dispatch,
     verify_medication_adherence,
     visit_feedback_to_health,
 )
@@ -95,6 +106,117 @@ def api_plan_meal(
 ) -> dict[str, Any]:
     """从照护计划创建助餐配送单。"""
     return plan_meal_from_care(care_plan_id, meal_type, delivery_addr, delivery_time, elder_id)
+
+
+# ============================================================================
+# 链 14：助餐配送 → 出餐确认 → 健康档案（领取前的出餐确认单）
+# ============================================================================
+
+@router.post("/accept-pickup-request")
+def api_accept_pickup_request(
+    meal_id: int,
+    window: str = Query(description="受理窗口"),
+    operator: str = Query(description="经办人"),
+    sides: str = Query(description="配菜内容"),
+    meal_category: str = Query(default="热餐", description="餐食类别: 热餐 / 冷餐"),
+    bag_time: str = Query(default="", description="装袋时间 YYYY-MM-DD HH:MM"),
+) -> dict[str, Any]:
+    """受理取餐请求：发号、建出餐确认单并装袋。"""
+    return accept_pickup_request(meal_id, window, operator, sides, meal_category, bag_time)
+
+
+@router.post("/scan-pickup")
+def api_scan_pickup(
+    confirm_id: int,
+    operator: str = Query(description="经办人"),
+) -> dict[str, Any]:
+    """工作人员扫描认领，确认单进入待出餐确认。"""
+    return scan_pickup(confirm_id, operator)
+
+
+@router.post("/verify-dispatch")
+def api_verify_dispatch(
+    confirm_id: int,
+    operator: str = Query(description="核对人"),
+) -> dict[str, Any]:
+    """核对禁忌：按发餐规则判定这份餐是否符合领取条件。"""
+    return verify_dispatch(confirm_id, operator)
+
+
+@router.post("/confirm-dispatch")
+def api_confirm_dispatch(
+    confirm_id: int,
+    operator: str = Query(default="", description="确认人"),
+) -> dict[str, Any]:
+    """出餐确认：封存当次禁忌依据回执。"""
+    return confirm_dispatch(confirm_id, operator)
+
+
+@router.post("/correct-health-restrictions")
+def api_correct_health_restrictions(
+    health_file_id: int,
+    allergy: str = Query(default="", description="更正后的过敏史"),
+    disease: str = Query(default="", description="更正后的基础疾病"),
+    operator: str = Query(description="经办人"),
+) -> dict[str, Any]:
+    """健康档案更正禁忌，关联的在途出餐确认单接收复核。"""
+    return correct_health_restrictions(health_file_id, allergy, disease, operator)
+
+
+@router.post("/swap-side-dishes")
+def api_swap_side_dishes(
+    confirm_id: int,
+    new_sides: str = Query(description="换后的配菜内容"),
+    operator: str = Query(description="经办人"),
+    now: str = Query(default="", description="当前时间 YYYY-MM-DD HH:MM"),
+) -> dict[str, Any]:
+    """换同一份餐的配菜：原袋取消发放，新确认单沿用原取餐请求号。"""
+    return swap_side_dishes(confirm_id, new_sides, operator, now)
+
+
+@router.post("/handover-meal")
+def api_handover_meal(
+    confirm_id: int,
+    operator: str = Query(description="经办人"),
+    sides: str = Query(default="", description="交班冷餐配菜（缺省沿用原配菜）"),
+    now: str = Query(default="", description="当前时间 YYYY-MM-DD HH:MM"),
+) -> dict[str, Any]:
+    """交班：保留处理凭据，冷餐送到下班交接点，下一班凭原号接手。"""
+    return handover_to_next_shift(confirm_id, operator, sides, now)
+
+
+@router.post("/deliver-meal")
+def api_deliver_meal(
+    confirm_id: int,
+    operator: str = Query(description="交付人"),
+    location: str = Query(description="交付地点: 原窗口 / 交接点"),
+    now: str = Query(default="", description="当前时间 YYYY-MM-DD HH:MM"),
+) -> dict[str, Any]:
+    """拆袋交付：一请求只兑现一份，其余确认单取消、合规餐回收。"""
+    return deliver_meal(confirm_id, operator, location, now)
+
+
+@router.post("/sweep-expired-meals")
+def api_sweep_expired_meals(
+    now: str = Query(description="当前时间 YYYY-MM-DD HH:MM"),
+) -> dict[str, Any]:
+    """热餐保温到期清扫：到期未交付的热餐取消发放。"""
+    return sweep_expired_meals(now)
+
+
+@router.get("/pickup-request/{request_no}")
+def api_pickup_request_status(
+    request_no: str,
+    now: str = Query(default="", description="当前时间 YYYY-MM-DD HH:MM"),
+) -> dict[str, Any]:
+    """按取餐请求号查询原袋状态、可领取确认单与等待原因。"""
+    return pickup_request_status(request_no, now)
+
+
+@router.get("/dispatch-receipt/{confirm_id}")
+def api_dispatch_receipt(confirm_id: int) -> dict[str, Any]:
+    """出餐确认回执：查询当次封存的禁忌依据。"""
+    return dispatch_receipt(confirm_id)
 
 
 # ============================================================================

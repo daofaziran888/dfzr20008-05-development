@@ -219,6 +219,7 @@ def plan_meal_from_care(care_plan_id: int, meal_type: str,
         "生效版本": "v1",
         "备注说明": f"来自照护计划 {care_plan_id}",
         "关联照护计划ID": care_plan_id,
+        "关联老人ID": elder_id,
     }
     rows.append(meal)
     return {
@@ -816,6 +817,636 @@ def record_fund_with_eval(project: str, amount: float, date: str,
         "message": f"已登记经费支出 ¥{amount}",
         "fund_id": new_id,
         "evaluation_summary": eval_info,
+    }
+
+
+# ============================================================================
+# 链 14：助餐配送 → 出餐确认 → 健康档案（领取前的出餐确认单）
+#
+# 流程：受理取餐请求（发号）→ 扫描认领（待出餐确认）→ 核对禁忌 → 出餐确认
+# （封存回执）→ 拆袋交付。档案更正时在途确认单回退待复核并暂扣扫码响应；
+# 窗口可换同一份餐的配菜，也可保留处理凭据把未能处置的餐交下一班；
+# 同一取餐请求号全程有效，但领取资格只能兑现一份。
+# ============================================================================
+
+MEAL_CONFIRM_TERMINAL = ("已交付", "已取消")
+MEAL_CONFIRM_SEALED = ("已确认", "已交付")
+HOT_HOLD_HOURS = 2
+
+# 发餐规则 R1：配菜不得含老人过敏物（药物类过敏不涉餐食，只记入依据）
+ALLERGEN_MAP = {
+    "海鲜": ["海鲜", "鱼", "虾", "蟹", "贝"],
+    "花生": ["花生"],
+    "鸡蛋": ["鸡蛋", "炒蛋", "蛋"],
+    "牛奶": ["牛奶", "酸奶", "奶"],
+    "坚果": ["坚果", "核桃", "杏仁", "腰果"],
+    "芒果": ["芒果"],
+}
+
+
+def _now_str() -> str:
+    from datetime import datetime
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def _next_id_and_no(module: str, prefix: str) -> tuple[int, str]:
+    rows = store.rows(module)
+    new_id = max((int(row.get("id", 0)) for row in rows), default=0) + 1
+    return new_id, f"{prefix}-{new_id:04d}"
+
+
+def _split_terms(text: str) -> list[str]:
+    return [
+        term.strip()
+        for term in str(text or "").replace("，", "、").replace(",", "、").split("、")
+        if term.strip() and term.strip() not in ("无", "待确认", "待评估")
+    ]
+
+
+def _health_files_for_elder(elder_id: int) -> list[dict[str, Any]]:
+    """禁忌记录只从本单登记的那位老人取得：按关联老人ID取档，绝不按姓名。"""
+    return [h for h in store.rows("health_file") if h.get("关联老人ID") == elder_id]
+
+
+def _restriction_basis(elder_id: int) -> dict[str, Any]:
+    """汇总本单老人的禁忌依据（健康档案编号@版本），供确认单封存。"""
+    files = _health_files_for_elder(elder_id)
+    versions = [
+        f"{hf.get('登记编号', 'HEAL-?')}@{hf.get('生效版本', 'v1')}" for hf in files
+    ]
+    allergies: list[str] = []
+    diseases: list[str] = []
+    for hf in files:
+        allergies.extend(_split_terms(hf.get("过敏史", "")))
+        diseases.extend(_split_terms(hf.get("基础疾病", "")))
+    basis = (
+        f"依据 {'、'.join(versions) if versions else '无健康档案'}"
+        f"；过敏：{'、'.join(allergies) if allergies else '无'}"
+        f"；疾病：{'、'.join(diseases) if diseases else '无'}"
+    )
+    return {
+        "basis": basis,
+        "versions": "、".join(versions),
+        "allergies": allergies,
+        "diseases": diseases,
+    }
+
+
+def _evaluate_meal(meal_type: str, sides: str, allergies: list[str],
+                   diseases: list[str]) -> tuple[bool, list[str]]:
+    """发餐规则：判定这份餐是否符合领取条件。"""
+    failures: list[str] = []
+    # R1：配菜/餐食含老人过敏物 → 不符合
+    for allergy in allergies:
+        for key, tokens in ALLERGEN_MAP.items():
+            if key in allergy:
+                for token in tokens:
+                    if token in sides or token in meal_type:
+                        hit = f"配菜含过敏物「{token}」（{allergy}）"
+                        if hit not in failures:
+                            failures.append(hit)
+    # R2：糖尿病老人必须配糖尿病餐/低糖餐
+    if any("糖尿病" in d for d in diseases):
+        if "糖尿病" not in meal_type and "低糖" not in meal_type:
+            failures.append("糖尿病老人须配糖尿病餐/低糖餐")
+    return (not failures), failures
+
+
+def _hot_hold_until(bag_time: str, meal_category: str) -> str:
+    """热餐保温截止 = 装袋时间 + 2 小时；冷餐不计保温。"""
+    if meal_category != "热餐" or not bag_time:
+        return ""
+    try:
+        from datetime import datetime, timedelta
+        start = datetime.strptime(bag_time.strip(), "%Y-%m-%d %H:%M")
+        return (start + timedelta(hours=HOT_HOLD_HOURS)).strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return ""
+
+
+def _hot_expired(bag: dict[str, Any], now: str) -> bool:
+    deadline = str(bag.get("保温截止", ""))
+    return bool(deadline and now and now > deadline)
+
+
+def _find_request(request_no: str) -> dict[str, Any] | None:
+    for req in store.rows("_pickup_request"):
+        if req.get("请求编号") == request_no:
+            return req
+    return None
+
+
+def _bag_for_confirm(confirm_id: int) -> dict[str, Any] | None:
+    for bag in store.rows("_meal_bag"):
+        if bag.get("关联确认单ID") == confirm_id:
+            return bag
+    return None
+
+
+def _confirms_for_request(request_id: int) -> list[dict[str, Any]]:
+    bags = [b for b in store.rows("_meal_bag") if b.get("关联请求ID") == request_id]
+    confirm_ids = {b.get("关联确认单ID") for b in bags}
+    return [c for c in store.rows("meal_confirm") if c.get("id") in confirm_ids]
+
+
+def _release_bag(bag: dict[str, Any], now: str, reason: str) -> None:
+    """未用的合规餐回到其他订单；不合规或保温到期的餐取消发放，不得回收。"""
+    if bag.get("合规标记") == "合规" and not _hot_expired(bag, now):
+        bag["状态"] = "已回收"
+        bag["回收说明"] = f"{reason}，合规未用餐回到其他订单"
+    else:
+        bag["状态"] = "已取消发放"
+        bag["回收说明"] = reason
+
+
+def _new_confirmation(req: dict[str, Any], meal: dict[str, Any], *,
+                      window: str, location: str, sides: str,
+                      operator: str, note: str) -> dict[str, Any]:
+    conf_id, conf_no = _next_id_and_no("meal_confirm", "CONF")
+    elder_id = req["关联老人ID"]
+    basis = _restriction_basis(elder_id)
+    conf = {
+        "id": conf_id,
+        "status": "待核对",
+        "pending": True,
+        "abnormal": False,
+        "取餐请求号": req["请求编号"],
+        "关联配送单": meal.get("登记编号", ""),
+        "关联配送单ID": meal.get("id"),
+        "关联老人ID": elder_id,
+        "取餐窗口": window,
+        "餐食类型": meal.get("餐食类型", ""),
+        "配菜内容": sides,
+        "核对结果": "未核对",
+        "禁忌依据": basis["basis"],
+        "禁忌依据版本": basis["versions"],
+        "响应状态": "正常",
+        "当前位置": location,
+        "处理凭据": req["处理凭据"],
+        "经手人": "",
+        "核对人": "",
+        "核对时间": "",
+        "确认人": "",
+        "确认时间": "",
+        "登记编号": conf_no,
+        "负责人": operator,
+        "生效版本": "v1",
+        "备注说明": note,
+    }
+    store.rows("meal_confirm").append(conf)
+    return conf
+
+
+def _new_bag(req: dict[str, Any], conf: dict[str, Any], *,
+             meal_category: str, location: str, sides: str,
+             hold_until: str) -> dict[str, Any]:
+    bag_id, bag_no = _next_id_and_no("_meal_bag", "BAG")
+    bag = {
+        "id": bag_id,
+        "袋编号": bag_no,
+        "关联请求ID": req["id"],
+        "关联确认单ID": conf["id"],
+        "餐食类别": meal_category,
+        "配菜内容": sides,
+        "状态": "已装袋",
+        "位置": location,
+        "保温截止": hold_until,
+        "合规标记": "未核对",
+    }
+    store.rows("_meal_bag").append(bag)
+    return bag
+
+
+def accept_pickup_request(meal_id: int, window: str, operator: str,
+                          sides: str, meal_category: str = "热餐",
+                          bag_time: str = "") -> dict[str, Any]:
+    """受理取餐请求：老人拿到有编号的取餐请求，生成出餐确认单并装袋。"""
+    meal = _find_by_id("meal_deliver", meal_id)
+    if not meal:
+        return {"ok": False, "message": "配送单不存在"}
+    elder_id = meal.get("关联老人ID")
+    if not elder_id:
+        return {"ok": False, "message": "配送单未登记老人，无法受理取餐请求"}
+    elder = _find_by_id("elder", int(elder_id))
+    if not elder:
+        return {"ok": False, "message": "配送单登记的老人档案不存在"}
+
+    # 同一配送单只允许一个未了请求，防止重复取餐
+    for req in store.rows("_pickup_request"):
+        if req.get("关联配送单ID") == meal_id and req.get("状态") == "已受理":
+            return {
+                "ok": False,
+                "message": f"该配送单已有未了取餐请求 {req['请求编号']}",
+                "request_no": req["请求编号"],
+            }
+
+    req_id, req_no = _next_id_and_no("_pickup_request", "PICK")
+    request = {
+        "id": req_id,
+        "请求编号": req_no,
+        "关联配送单ID": meal_id,
+        "关联老人ID": elder_id,
+        "老人姓名": elder.get("姓名", ""),
+        "状态": "已受理",
+        "受理窗口": window,
+        "处理凭据": f"CRED-{req_id:04d}",
+        "兑现确认单ID": None,
+        "创建时间": _now_str(),
+    }
+    store.rows("_pickup_request").append(request)
+
+    conf = _new_confirmation(request, meal, window=window, location="原窗口",
+                             sides=sides, operator=operator,
+                             note=f"{window}受理取餐请求")
+    bag = _new_bag(request, conf, meal_category=meal_category, location="原窗口",
+                   sides=sides, hold_until=_hot_hold_until(bag_time, meal_category))
+    return {
+        "ok": True,
+        "message": f"已受理取餐请求 {req_no}，出餐确认单 {conf['登记编号']} 待核对",
+        "request_no": req_no,
+        "credential": request["处理凭据"],
+        "confirm_id": conf["id"],
+        "bag_id": bag["id"],
+        "hold_until": bag["保温截止"],
+    }
+
+
+def scan_pickup(confirm_id: int, operator: str) -> dict[str, Any]:
+    """工作人员扫描认领：确认单进入待出餐确认。"""
+    conf = _find_by_id("meal_confirm", confirm_id)
+    if not conf:
+        return {"ok": False, "message": "出餐确认单不存在"}
+    if conf.get("status") != "待核对":
+        return {"ok": False, "message": f"当前状态 {conf.get('status')}，仅待核对确认单可扫描认领"}
+    conf["status"] = "待确认"
+    conf["经手人"] = operator
+    return {"ok": True, "message": f"{operator} 已扫描认领，等待出餐确认", "confirm_id": confirm_id}
+
+
+def verify_dispatch(confirm_id: int, operator: str) -> dict[str, Any]:
+    """核对禁忌：按发餐规则判定这份餐是否符合领取条件。"""
+    conf = _find_by_id("meal_confirm", confirm_id)
+    if not conf:
+        return {"ok": False, "message": "出餐确认单不存在"}
+    if conf.get("status") in MEAL_CONFIRM_SEALED + ("已取消",):
+        return {"ok": False, "message": f"确认单已{conf.get('status')}，回执封存不可改写"}
+
+    basis = _restriction_basis(int(conf["关联老人ID"]))
+    passed, failures = _evaluate_meal(
+        str(conf.get("餐食类型", "")), str(conf.get("配菜内容", "")),
+        basis["allergies"], basis["diseases"])
+
+    conf["禁忌依据"] = basis["basis"]
+    conf["禁忌依据版本"] = basis["versions"]
+    conf["核对结果"] = "通过" if passed else "不通过"
+    conf["核对人"] = operator
+    conf["核对时间"] = _now_str()
+
+    bag = _bag_for_confirm(confirm_id)
+    if bag:
+        bag["合规标记"] = "合规" if passed else "不合规"
+
+    if passed:
+        if conf.get("status") == "待复核":
+            conf["status"] = "待确认"
+        conf["响应状态"] = "正常"
+        message = "禁忌核对通过，可出餐确认"
+    else:
+        # 档案确认不能用已装袋配菜：回退待复核，继续暂扣扫码响应
+        conf["status"] = "待复核"
+        conf["响应状态"] = "暂扣"
+        message = "禁忌核对不通过：" + "；".join(failures)
+    return {
+        "ok": True,
+        "passed": passed,
+        "failures": failures,
+        "basis": basis["basis"],
+        "message": message,
+    }
+
+
+def confirm_dispatch(confirm_id: int, operator: str) -> dict[str, Any]:
+    """出餐确认：封存当次禁忌依据回执，餐袋转待交付。"""
+    from app.services import service_for
+    service = service_for("meal_confirm")
+    entry, message = service.run_action(confirm_id, "出餐确认")
+    if entry is None:
+        return {"ok": False, "message": message}
+    if operator:
+        entry["确认人"] = operator
+    bag = _bag_for_confirm(confirm_id)
+    if bag and bag.get("状态") == "已装袋":
+        bag["状态"] = "待交付"
+    return {"ok": True, "message": message, "receipt": dispatch_receipt(confirm_id)}
+
+
+def correct_health_restrictions(health_file_id: int, allergy: str,
+                                disease: str, operator: str) -> dict[str, Any]:
+    """健康档案更正禁忌：依据关联的出餐确认单接收复核。
+
+    在途确认单（待核对/待确认/待复核）回退待复核并暂扣扫码响应；
+    已确认/已交付的回执封存，后续更正不得改写。
+    """
+    hf = _find_by_id("health_file", health_file_id)
+    if not hf:
+        return {"ok": False, "message": "健康档案不存在"}
+    elder_id = hf.get("关联老人ID")
+    if not elder_id:
+        return {"ok": False, "message": "健康档案未关联老人，无法定位复核范围"}
+
+    if allergy:
+        hf["过敏史"] = allergy
+    if disease:
+        hf["基础疾病"] = disease
+    old_version = str(hf.get("生效版本", "v1"))
+    try:
+        hf["生效版本"] = f"v{int(old_version.lstrip('v')) + 1}"
+    except ValueError:
+        hf["生效版本"] = f"{old_version}+"
+    hf["备注说明"] = f"{hf.get('备注说明', '')} | 禁忌更正（{operator}）".strip(" |")
+
+    affected: list[int] = []
+    sealed: list[int] = []
+    review_basis = f"{hf.get('登记编号', 'HEAL-?')}@{hf['生效版本']}"
+    for conf in store.rows("meal_confirm"):
+        if conf.get("关联老人ID") != elder_id:
+            continue
+        if conf.get("status") in MEAL_CONFIRM_TERMINAL + MEAL_CONFIRM_SEALED:
+            sealed.append(conf["id"])
+            continue
+        conf["status"] = "待复核"
+        conf["响应状态"] = "暂扣"
+        conf["复核依据"] = review_basis
+        conf["备注说明"] = f"{conf.get('备注说明', '')} | 档案更正复核（{review_basis}）"
+        affected.append(conf["id"])
+
+    return {
+        "ok": True,
+        "message": (
+            f"健康档案禁忌已更正为 {hf['生效版本']}，"
+            f"{len(affected)} 张在途确认单回退待复核并暂扣扫码响应"
+        ),
+        "health_file_id": health_file_id,
+        "生效版本": hf["生效版本"],
+        "affected_confirmations": affected,
+        "sealed_receipts": sealed,
+    }
+
+
+def swap_side_dishes(confirm_id: int, new_sides: str, operator: str,
+                     now: str = "") -> dict[str, Any]:
+    """换同一份餐的配菜：原袋取消发放，新确认单沿用原取餐请求号。"""
+    conf = _find_by_id("meal_confirm", confirm_id)
+    if not conf:
+        return {"ok": False, "message": "出餐确认单不存在"}
+    if conf.get("status") != "待复核" or conf.get("核对结果") != "不通过":
+        return {"ok": False, "message": "仅核对不通过的确认单可换配菜"}
+    req = _find_request(str(conf["取餐请求号"]))
+    meal = _find_by_id("meal_deliver", int(conf["关联配送单ID"]))
+    if not req or not meal:
+        return {"ok": False, "message": "取餐请求或配送单缺失"}
+
+    old_bag = _bag_for_confirm(confirm_id)
+    old_bag_no = old_bag.get("袋编号") if old_bag else ""
+    if old_bag:
+        # 原袋取消发放：不合规的餐不得回到其他订单
+        old_bag["状态"] = "已取消发放"
+        old_bag["回收说明"] = "核对不通过换配菜，原袋取消发放"
+    conf["status"] = "已取消"
+    conf["pending"] = False
+    conf["备注说明"] = f"{conf.get('备注说明', '')} | 已换配菜，原袋取消发放"
+
+    new_conf = _new_confirmation(req, meal, window=str(conf.get("取餐窗口", "")),
+                                 location=str(conf.get("当前位置", "原窗口")),
+                                 sides=new_sides, operator=operator,
+                                 note=f"换配菜接替 {conf['登记编号']}")
+    category = str(old_bag.get("餐食类别", "热餐")) if old_bag else "热餐"
+    hold_until = _hot_hold_until(now, category) or (old_bag.get("保温截止", "") if old_bag else "")
+    new_bag = _new_bag(req, new_conf, meal_category=category,
+                       location=str(conf.get("当前位置", "原窗口")),
+                       sides=new_sides, hold_until=hold_until)
+    return {
+        "ok": True,
+        "message": (
+            f"已换配菜：原袋 {old_bag_no} 取消发放，"
+            f"新确认单 {new_conf['登记编号']} 沿用原取餐请求 {req['请求编号']}"
+        ),
+        "request_no": req["请求编号"],
+        "credential": req["处理凭据"],
+        "cancelled_confirm_id": confirm_id,
+        "cancelled_bag": old_bag_no,
+        "new_confirm_id": new_conf["id"],
+        "new_bag_id": new_bag["id"],
+    }
+
+
+def handover_to_next_shift(confirm_id: int, operator: str, sides: str = "",
+                           now: str = "") -> dict[str, Any]:
+    """交班：保留处理凭据，把未能处置的餐以冷餐送到下班交接点。
+
+    原窗口的确认单继续履行，交接点同样凭原取餐请求号取餐。
+    """
+    conf = _find_by_id("meal_confirm", confirm_id)
+    if not conf:
+        return {"ok": False, "message": "出餐确认单不存在"}
+    if conf.get("status") in MEAL_CONFIRM_TERMINAL:
+        return {"ok": False, "message": f"确认单已{conf.get('status')}，无需交班"}
+    req = _find_request(str(conf["取餐请求号"]))
+    meal = _find_by_id("meal_deliver", int(conf["关联配送单ID"]))
+    if not req or not meal:
+        return {"ok": False, "message": "取餐请求或配送单缺失"}
+    if req.get("状态") != "已受理":
+        return {"ok": False, "message": f"取餐请求已{req.get('状态')}，不能交班"}
+
+    handover_sides = sides or str(conf.get("配菜内容", ""))
+    new_conf = _new_confirmation(req, meal, window="下班交接点", location="交接点",
+                                 sides=handover_sides, operator=operator,
+                                 note=f"交班接续 {conf['登记编号']}，保留处理凭据")
+    new_bag = _new_bag(req, new_conf, meal_category="冷餐", location="交接点",
+                       sides=handover_sides, hold_until="")
+    return {
+        "ok": True,
+        "message": (
+            f"已交班：冷餐 {new_bag['袋编号']} 送到下班交接点，"
+            f"下一班凭原取餐请求 {req['请求编号']} 与处理凭据 {req['处理凭据']} 接手"
+        ),
+        "request_no": req["请求编号"],
+        "credential": req["处理凭据"],
+        "handover_confirm_id": new_conf["id"],
+        "handover_bag_id": new_bag["id"],
+    }
+
+
+def deliver_meal(confirm_id: int, operator: str, location: str,
+                 now: str = "") -> dict[str, Any]:
+    """拆袋交付：只有完成出餐确认且核对通过的餐才能交付，一请求只兑现一份。"""
+    conf = _find_by_id("meal_confirm", confirm_id)
+    if not conf:
+        return {"ok": False, "message": "出餐确认单不存在"}
+    req = _find_request(str(conf["取餐请求号"]))
+    if not req:
+        return {"ok": False, "message": "取餐请求缺失"}
+    if req.get("状态") == "已兑现":
+        return {"ok": False, "message": f"取餐请求 {req['请求编号']} 已兑现，领取资格只能兑现一份"}
+    if conf.get("status") in MEAL_CONFIRM_TERMINAL:
+        return {"ok": False, "message": f"确认单{conf.get('status')}，不能交付"}
+    if conf.get("响应状态") == "暂扣" or conf.get("status") == "待复核":
+        return {"ok": False, "message": "扫码响应暂扣中：档案复核未完成，餐品不得交付"}
+    if conf.get("禁忌依据") and conf.get("核对结果") != "通过":
+        return {"ok": False, "message": "该餐带已确认禁忌且未完成核对，不得交付"}
+    if conf.get("status") != "已确认":
+        return {"ok": False, "message": f"确认单当前 {conf.get('status')}，出餐确认未完成不得交付"}
+
+    bag = _bag_for_confirm(confirm_id)
+    if not bag or bag.get("状态") != "待交付":
+        return {"ok": False, "message": "餐袋不在待交付状态"}
+    if bag.get("位置") != location:
+        return {"ok": False, "message": f"该餐在{bag.get('位置')}，{operator} 不能在{location}拆袋交付"}
+    if _hot_expired(bag, now):
+        return {"ok": False, "message": "热餐保温已到期，不得交付"}
+
+    now_stamp = now or _now_str()
+    conf["status"] = "已交付"
+    conf["pending"] = False
+    conf["交付人"] = operator
+    conf["交付时间"] = now_stamp
+    bag["状态"] = "已交付"
+    req["状态"] = "已兑现"
+    req["兑现确认单ID"] = confirm_id
+
+    # 同一请求的其余确认单全部取消，未用的合规餐回到其他订单
+    released: list[dict[str, Any]] = []
+    for other in _confirms_for_request(req["id"]):
+        if other["id"] == confirm_id or other.get("status") in MEAL_CONFIRM_TERMINAL:
+            continue
+        other["status"] = "已取消"
+        other["pending"] = False
+        other["备注说明"] = f"{other.get('备注说明', '')} | 请求已兑现，取消发放"
+        other_bag = _bag_for_confirm(other["id"])
+        if other_bag and other_bag.get("状态") not in ("已交付",):
+            _release_bag(other_bag, now_stamp, "请求已兑现")
+            released.append({"袋编号": other_bag["袋编号"], "状态": other_bag["状态"]})
+
+    return {
+        "ok": True,
+        "message": f"{operator} 已在{location}凭 {req['请求编号']} 拆袋交付",
+        "request_no": req["请求编号"],
+        "confirm_id": confirm_id,
+        "released_bags": released,
+    }
+
+
+def sweep_expired_meals(now: str) -> dict[str, Any]:
+    """热餐保留到待交付为止：保温到期未交付即取消发放，不回到其他订单。"""
+    expired: list[str] = []
+    for bag in store.rows("_meal_bag"):
+        if bag.get("餐食类别") != "热餐":
+            continue
+        if bag.get("状态") not in ("已装袋", "待交付"):
+            continue
+        if not _hot_expired(bag, now):
+            continue
+        bag["状态"] = "已取消发放"
+        bag["回收说明"] = "热餐保温到期，取消发放"
+        conf = _find_by_id("meal_confirm", int(bag["关联确认单ID"]))
+        if conf and conf.get("status") not in MEAL_CONFIRM_TERMINAL:
+            conf["status"] = "已取消"
+            conf["pending"] = False
+            conf["备注说明"] = f"{conf.get('备注说明', '')} | 热餐保温到期，取消发放"
+        expired.append(bag["袋编号"])
+    return {"ok": True, "expired_bags": expired,
+            "message": f"{len(expired)} 个热餐袋保温到期取消发放"}
+
+
+def _claimable(conf: dict[str, Any], now: str) -> tuple[bool, str]:
+    if conf.get("status") in MEAL_CONFIRM_TERMINAL:
+        return False, f"确认单{conf.get('status')}"
+    if conf.get("status") == "待复核" or conf.get("响应状态") == "暂扣":
+        return False, "档案复核中，扫码响应暂扣"
+    if conf.get("核对结果") != "通过":
+        return False, "禁忌核对未完成"
+    if conf.get("status") != "已确认":
+        return False, "出餐确认未完成"
+    bag = _bag_for_confirm(int(conf["id"]))
+    if bag and _hot_expired(bag, now):
+        return False, "热餐保温已到期"
+    return True, "可领取"
+
+
+def pickup_request_status(request_no: str, now: str = "") -> dict[str, Any]:
+    """按取餐请求号查询：原袋是否取消发放、哪张餐单还能领、为何有的请求不必等。"""
+    req = _find_request(request_no)
+    if not req:
+        return {"ok": False, "message": f"取餐请求 {request_no} 不存在"}
+    confs = _confirms_for_request(req["id"])
+    bags = [b for b in store.rows("_meal_bag") if b.get("关联请求ID") == req["id"]]
+
+    confirm_view = []
+    claimable_ids: list[int] = []
+    for conf in confs:
+        ok, reason = _claimable(conf, now)
+        if ok:
+            claimable_ids.append(conf["id"])
+        confirm_view.append({
+            "id": conf["id"],
+            "登记编号": conf["登记编号"],
+            "status": conf["status"],
+            "当前位置": conf.get("当前位置", ""),
+            "核对结果": conf.get("核对结果", ""),
+            "响应状态": conf.get("响应状态", ""),
+            "可领取": ok,
+            "说明": reason,
+        })
+    bag_view = [
+        {
+            "袋编号": bag["袋编号"],
+            "状态": bag["状态"],
+            "位置": bag["位置"],
+            "餐食类别": bag["餐食类别"],
+            "保温截止": bag.get("保温截止", ""),
+            "合规标记": bag.get("合规标记", ""),
+        }
+        for bag in bags
+    ]
+    held = any(
+        c.get("响应状态") == "暂扣"
+        for c in confs
+        if c.get("status") not in MEAL_CONFIRM_TERMINAL
+    )
+    return {
+        "ok": True,
+        "request": {
+            "请求编号": req["请求编号"],
+            "状态": req["状态"],
+            "老人姓名": req["老人姓名"],
+            "处理凭据": req["处理凭据"],
+            "兑现确认单ID": req.get("兑现确认单ID"),
+        },
+        "原袋状态": bags[0]["状态"] if bags else "",
+        "可领取确认单": claimable_ids,
+        "confirmations": confirm_view,
+        "bags": bag_view,
+        "说明": "档案复核中，扫码响应暂扣，需等待复核" if held else "无在途复核，无需等待",
+    }
+
+
+def dispatch_receipt(confirm_id: int) -> dict[str, Any]:
+    """出餐确认回执：当次使用的禁忌依据随回执封存，后续更正不改写。"""
+    conf = _find_by_id("meal_confirm", confirm_id)
+    if not conf:
+        return {"ok": False, "message": "出餐确认单不存在"}
+    return {
+        "ok": True,
+        "登记编号": conf.get("登记编号", ""),
+        "取餐请求号": conf.get("取餐请求号", ""),
+        "status": conf.get("status", ""),
+        "禁忌依据": conf.get("禁忌依据", ""),
+        "禁忌依据版本": conf.get("禁忌依据版本", ""),
+        "核对人": conf.get("核对人", ""),
+        "核对时间": conf.get("核对时间", ""),
+        "确认人": conf.get("确认人", ""),
+        "确认时间": conf.get("确认时间", ""),
+        "回执说明": "已确认回执封存当次禁忌依据，后续档案更正不改写",
     }
 
 

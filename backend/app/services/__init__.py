@@ -7,6 +7,7 @@ from app.services.health_file import HealthFileService
 from app.services.care_plan import CarePlanService
 from app.services.home_visit import HomeVisitService
 from app.services.meal_deliver import MealDeliverService
+from app.services.meal_confirm import MealConfirmService
 from app.services.house_clean import HouseCleanService
 from app.services.medicine_rem import MedicineRemService
 from app.services.rehab_train import RehabTrainService
@@ -27,6 +28,7 @@ SERVICES: dict[str, BaseModuleService] = {
     "care_plan": CarePlanService(),
     "home_visit": HomeVisitService(),
     "meal_deliver": MealDeliverService(),
+    "meal_confirm": MealConfirmService(),
     "house_clean": HouseCleanService(),
     "medicine_rem": MedicineRemService(),
     "rehab_train": RehabTrainService(),
